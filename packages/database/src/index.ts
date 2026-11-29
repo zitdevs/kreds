@@ -12,6 +12,8 @@ export {
   type Account,
   type ClaimResult,
   type GitHubProfile,
+  type ZitidClaim,
+  ZitidLinkConflictError,
 } from "./repositories/identity-repository.js";
 export {
   InstallationRepository,
