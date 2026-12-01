@@ -1,4 +1,4 @@
-import { SiteFooter } from "@kreds/ui";
+import { CookieSettingsButton, SiteFooter } from "@kreds/ui";
 import { links, site } from "@/lib/site";
 
 const groups = [
@@ -42,6 +42,7 @@ export function Footer() {
       authorUrl={site.authorUrl}
       domain={site.domain}
       licenseHref={links.license}
+      meta={<CookieSettingsButton />}
     />
   );
 }
