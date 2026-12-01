@@ -352,3 +352,10 @@ export {
   type UnobservedCaps,
   type UnobservedTally,
 } from "./access/observation.js";
+
+export {
+  ANALYTICS_DISTINCT_ID_MAX_LENGTH,
+  deriveAnalyticsDistinctId,
+  isAnalyticsDistinctId,
+  type Sha256,
+} from "./analytics/distinct-id.js";
