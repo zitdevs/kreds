@@ -406,7 +406,7 @@ function zitidAndGitHub(fake: FakeZitid = {}) {
   return { fetchMock, calls, called };
 }
 
-function zitidHarness() {
+function zitidHarness(options: { analytics?: FakeAnalytics } = {}) {
   const sessions = new SessionService(zitidConfig);
   const oauth = new GitHubOAuthService(zitidConfig);
   const zitid = new ZitidService(zitidConfig);
@@ -424,11 +424,23 @@ function zitidHarness() {
     authorizations as never,
     consents as never,
     zitid,
+    options.analytics as never,
   );
   return { controller, sessions, authorizations, consents, identities };
 }
 
 type ZitidHarness = ReturnType<typeof zitidHarness>;
+
+const DISTINCT_ID = "kreds:e395d20e44176459bfef57508503bb84658c9fa3";
+
+/** `AnalyticsIdentity` as the controller sees it. */
+function fakeAnalytics() {
+  return {
+    register: vi.fn<(zitidUserId: string) => void>(),
+    distinctIdFor: vi.fn(async (zitidUserId: string | null) => (zitidUserId ? DISTINCT_ID : null)),
+  };
+}
+type FakeAnalytics = ReturnType<typeof fakeAnalytics>;
 
 /** The browser leaving for ZitID, and what ZitID sends back to the callback. */
 function sentToZitid(h: ZitidHarness) {
@@ -811,5 +823,148 @@ describe("an instance that signs in with GitHub directly", () => {
 
     expect(h.identities.claim).toHaveBeenCalled();
     expect(claimWithZitid).not.toHaveBeenCalled();
+  });
+});
+
+describe("identified product analytics", () => {
+  it("registers the ZitID user once the sign-in through ZitID has succeeded", async () => {
+    zitidAndGitHub();
+    const analytics = fakeAnalytics();
+    const h = zitidHarness({ analytics });
+    const { request, state } = await backFromZitid(h);
+    const { response, redirect, cookies } = fakeResponse();
+
+    await h.controller.callback(request, response, "code-a1", state);
+
+    expect(cookies.has(SESSION_COOKIE)).toBe(true);
+    expect(analytics.register).toHaveBeenCalledOnce();
+    expect(analytics.register).toHaveBeenCalledWith(ZITID_USER);
+    expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?welcome=new");
+  });
+
+  it("registers nobody when the sign-in did not happen", async () => {
+    for (const [fake, conflict] of [
+      [{ gitHubUser: 9999 }, false],
+      [{}, true],
+    ] as const) {
+      zitidAndGitHub(fake);
+      const analytics = fakeAnalytics();
+      const h = zitidHarness({ analytics });
+      if (conflict) h.identities.claimWithZitid.mockRejectedValueOnce(new ZitidLinkConflictError());
+      const { request, state } = await backFromZitid(h);
+
+      await h.controller.callback(request, fakeResponse().response, "code-a2", state);
+
+      expect(analytics.register).not.toHaveBeenCalled();
+    }
+  });
+
+  /** Analytics is never a reason for a sign-in to fail. */
+  it("signs the person in even when analytics throws", async () => {
+    zitidAndGitHub();
+    const analytics = fakeAnalytics();
+    analytics.register.mockImplementation(() => {
+      throw new Error("analytics exploded");
+    });
+    const h = zitidHarness({ analytics });
+    const { request, state } = await backFromZitid(h);
+    const { response, redirect, cookies } = fakeResponse();
+
+    await h.controller.callback(request, response, "code-a3", state);
+
+    expect(cookies.has(SESSION_COOKIE)).toBe(true);
+    expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?welcome=new");
+  });
+
+  it("registers nobody for a sign-in with GitHub directly", async () => {
+    gitHub();
+    const h = harness();
+    const analytics = fakeAnalytics();
+    const controller = new AuthController(
+      new GitHubOAuthService(config),
+      h.sessions,
+      h.identities as never,
+      config,
+      h.authorizations as never,
+      h.consents as never,
+      undefined,
+      analytics as never,
+    );
+    const started = fakeResponse();
+    controller.start(started.response);
+    const state = new URL(started.redirect.mock.calls[0]?.[0] as string).searchParams.get("state");
+    const request = {
+      cookies: { [OAUTH_STATE_COOKIE]: started.cookies.get(OAUTH_STATE_COOKIE) },
+    } as unknown as Request;
+
+    await controller.callback(request, fakeResponse().response, "code-a4", state as string);
+
+    expect(h.identities.claim).toHaveBeenCalled();
+    expect(analytics.register).not.toHaveBeenCalled();
+  });
+});
+
+describe("the session's analytics id", () => {
+  const PERSON = {
+    user: { id: "user-isaac", displayName: "Isaac" },
+    identity: { login: "isaac" },
+    avatarUrl: null,
+  };
+
+  function signedIn(zitidUserId: string | null, analytics?: FakeAnalytics) {
+    const sessions = new SessionService(config);
+    const identities = { findAccount: vi.fn(async () => ({ ...PERSON, zitidUserId })) };
+    const controller = new AuthController(
+      new GitHubOAuthService(config),
+      sessions,
+      identities as never,
+      config,
+      null,
+      {} as never,
+      undefined,
+      analytics as never,
+    );
+    const issuing = fakeResponse();
+    sessions.issueSession(issuing.response, { userId: "user-isaac", gitHubUserId: ISAAC });
+    const request = {
+      cookies: { [SESSION_COOKIE]: issuing.cookies.get(SESSION_COOKIE) },
+    } as unknown as Request;
+    return { controller, request };
+  }
+
+  it("is the Distinct ID of an account linked to ZitID", async () => {
+    const analytics = fakeAnalytics();
+    const { controller, request } = signedIn(ZITID_USER, analytics);
+
+    const session = await controller.session(request);
+
+    expect(session.analyticsId).toBe(DISTINCT_ID);
+    expect(analytics.distinctIdFor).toHaveBeenCalledWith(ZITID_USER);
+    // The browser gets the derived id, never the ZitID user id.
+    expect(JSON.stringify(session)).not.toContain(ZITID_USER);
+    expect(session.user).toEqual({
+      id: "user-isaac",
+      displayName: "Isaac",
+      login: "isaac",
+      avatarUrl: null,
+      gitHubUserId: ISAAC,
+    });
+  });
+
+  it("is absent for an account with no ZitID link", async () => {
+    const { controller, request } = signedIn(null, fakeAnalytics());
+    const session = await controller.session(request);
+    expect(session.user).not.toBeNull();
+    expect(session).not.toHaveProperty("analyticsId");
+  });
+
+  it("is absent when analytics is not configured", async () => {
+    const { controller, request } = signedIn(ZITID_USER);
+    expect(await controller.session(request)).not.toHaveProperty("analyticsId");
+  });
+
+  it("is absent when signed out", async () => {
+    const { controller } = signedIn(ZITID_USER, fakeAnalytics());
+    expect(await controller.session({ cookies: {} } as unknown as Request)).toEqual({ user: null });
   });
 });

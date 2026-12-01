@@ -207,3 +207,80 @@ describe("the sign-in provider", () => {
     ).toThrow(/ZITID_ISSUER/);
   });
 });
+
+/**
+ * Identified product analytics. Off unless all three are set: a self-hosted
+ * instance never talks to ZitDevs Analytics (Law XII).
+ */
+describe("ZitDevs Analytics", () => {
+  const ANALYTICS = {
+    ANALYTICS_ORIGIN: "https://analytics.zitdevs.com",
+    ANALYTICS_WEBSITE_ID: "25cde335-408e-425b-be19-8b90ba66281c",
+    ANALYTICS_TOKEN: `zap_${"a".repeat(64)}`,
+  };
+
+  it("is off by default, and blank means unset", () => {
+    const env = validateEnv({
+      ...REQUIRED,
+      ANALYTICS_ORIGIN: " ",
+      ANALYTICS_WEBSITE_ID: "",
+      ANALYTICS_TOKEN: "",
+    });
+    expect(env.ANALYTICS_ORIGIN).toBeUndefined();
+    expect(env.ANALYTICS_WEBSITE_ID).toBeUndefined();
+    expect(env.ANALYTICS_TOKEN).toBeUndefined();
+  });
+
+  it("reads all three, trimmed, without a trailing slash on the origin", () => {
+    const env = validateEnv({
+      ...REQUIRED,
+      ...ANALYTICS,
+      ANALYTICS_ORIGIN: " https://analytics.zitdevs.com/ ",
+      ANALYTICS_TOKEN: ` ${ANALYTICS.ANALYTICS_TOKEN} `,
+    });
+    expect(env.ANALYTICS_ORIGIN).toBe("https://analytics.zitdevs.com");
+    expect(env.ANALYTICS_WEBSITE_ID).toBe(ANALYTICS.ANALYTICS_WEBSITE_ID);
+    expect(env.ANALYTICS_TOKEN).toBe(ANALYTICS.ANALYTICS_TOKEN);
+  });
+
+  /** Half a configuration is a mistake, not a quieter feature. */
+  it("refuses some without the others, naming what is missing", () => {
+    expect(() =>
+      validateEnv({ ...REQUIRED, ANALYTICS_ORIGIN: ANALYTICS.ANALYTICS_ORIGIN }),
+    ).toThrow(/ANALYTICS_WEBSITE_ID[\s\S]*ANALYTICS_TOKEN/);
+    expect(() => validateEnv({ ...REQUIRED, ANALYTICS_TOKEN: ANALYTICS.ANALYTICS_TOKEN })).toThrow(
+      /ANALYTICS_ORIGIN[\s\S]*ANALYTICS_WEBSITE_ID/,
+    );
+  });
+
+  /** The token is a bearer credential: never over plain HTTP, never to a path. */
+  it("refuses an origin that is not a bare https origin", () => {
+    for (const origin of [
+      "http://analytics.zitdevs.com",
+      "https://analytics.zitdevs.com/api",
+      "https://analytics.zitdevs.com?x=1",
+      "analytics.zitdevs.com",
+    ]) {
+      expect(
+        () => validateEnv({ ...REQUIRED, ...ANALYTICS, ANALYTICS_ORIGIN: origin }),
+        origin,
+      ).toThrow(/ANALYTICS_ORIGIN/);
+    }
+  });
+
+  it("refuses a website id that is not a UUID", () => {
+    expect(() => validateEnv({ ...REQUIRED, ...ANALYTICS, ANALYTICS_WEBSITE_ID: "kreds" })).toThrow(
+      /ANALYTICS_WEBSITE_ID/,
+    );
+  });
+
+  it("refuses a token that is not an analytics token, without echoing it", () => {
+    for (const token of ["zap_short", `zap_${"A".repeat(64)}`, `sk_${"a".repeat(64)}`]) {
+      const refuse = () => validateEnv({ ...REQUIRED, ...ANALYTICS, ANALYTICS_TOKEN: token });
+      expect(refuse, token).toThrow(/ANALYTICS_TOKEN/);
+      expect(refuse, token).toThrow(
+        expect.objectContaining({ message: expect.not.stringContaining(token) }),
+      );
+    }
+  });
+});

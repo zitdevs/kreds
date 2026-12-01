@@ -22,6 +22,7 @@ import {
 } from "@kreds/database";
 import { gitHubUserId, PUBLIC_ACTIVITY_CONSENT } from "@kreds/domain";
 
+import { AnalyticsIdentity } from "../analytics/analytics-identity.js";
 import type { Env } from "../config/env.js";
 import { GitHubOAuthService, type GrantedToken } from "./github-oauth.service.js";
 import {
@@ -80,6 +81,9 @@ export class AuthController {
     @Optional() @Inject(Authorizations) private readonly authorizations: Authorizations | null,
     private readonly consents: Consents,
     private readonly zitid?: ZitidService,
+    // Inert unless `ANALYTICS_*` is configured, which a self-hosted instance
+    // never needs to do.
+    @Optional() private readonly analytics?: AnalyticsIdentity,
   ) {
     this.appUrl = config.get("KREDS_APP_URL", { infer: true });
     this.throughZitid = config.get("AUTH_PROVIDER", { infer: true }) === "zitid";
@@ -231,6 +235,7 @@ export class AuthController {
       response.redirect(`${this.appUrl}/?signin=${outcome.kind}`);
       return;
     }
+    if (link) this.registerForAnalytics(link.zitidUserId);
     // 09: Identity, "Your Kreds history starts before your Kreds account does."
     // The product shows a different first screen when work was already waiting.
     response.redirect(`${this.appUrl}/?welcome=${outcome.hadPriorHistory ? "returning" : "new"}`);
@@ -266,9 +271,30 @@ export class AuthController {
     });
   }
 
-  /** Who the caller is, or `null`. The web app's session check. */
+  /**
+   * Fire and forget, after the sign-in has fully succeeded. Only sign-ins
+   * through ZitID are identified, and nothing about analytics, a failure
+   * included, may change how a sign-in ends.
+   */
+  private registerForAnalytics(zitidUserId: string): void {
+    try {
+      this.analytics?.register(zitidUserId);
+    } catch {
+      // Best effort. Nothing is logged: the only detail would be the person.
+    }
+  }
+
+  /**
+   * Who the caller is, or `null`. The web app's session check.
+   *
+   * `analyticsId` is present only when this instance has identified analytics
+   * configured and the account is linked to ZitID. It is the pseudonymous
+   * Distinct ID, never the ZitID user id it is derived from.
+   */
   @Get("session")
-  async session(@Req() request: Request): Promise<{ user: SessionUser | null }> {
+  async session(
+    @Req() request: Request,
+  ): Promise<{ user: SessionUser | null; analyticsId?: string }> {
     const cookies = request.cookies as Record<string, string | undefined> | undefined;
     const payload = this.sessions.readSession(cookies?.[SESSION_COOKIE]);
     if (!payload) return { user: null };
@@ -279,6 +305,7 @@ export class AuthController {
     const account = await this.identities.findAccount(gitHubUserId(payload.gitHubUserId));
     if (!account || account.user.id !== payload.userId) return { user: null };
 
+    const analyticsId = await this.analyticsIdFor(account.zitidUserId);
     return {
       user: {
         id: account.user.id,
@@ -289,7 +316,17 @@ export class AuthController {
         avatarUrl: account.avatarUrl,
         gitHubUserId: payload.gitHubUserId,
       },
+      ...(analyticsId ? { analyticsId } : {}),
     };
+  }
+
+  /** `null` rather than a failed session check, whatever analytics does. */
+  private async analyticsIdFor(zitidUserId: string | null): Promise<string | null> {
+    try {
+      return (await this.analytics?.distinctIdFor(zitidUserId)) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   @Post("signout")

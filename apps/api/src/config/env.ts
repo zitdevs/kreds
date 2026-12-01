@@ -30,6 +30,16 @@ const optionalInterval = z.preprocess(
   z.coerce.number().int().positive().optional(),
 );
 
+/** `https://host[:port]` and nothing after it. */
+function isBareHttpsOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && url.origin === value;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The environment this service needs, validated once at boot.
  *
@@ -199,8 +209,56 @@ export const envSchema = z
      * an unset poll interval is.
      */
     KREDS_NETWORK_RETRY_INTERVAL_MS: optionalInterval,
+
+    /**
+     * ZitDevs Analytics, for identified product analytics on the hosted
+     * instance. All three or none, and none is the default: a self-hosted
+     * instance never talks to it (Law XII).
+     *
+     * With them set, a sign-in through ZitID registers the person's
+     * pseudonymous Distinct ID and ZitID user id with the analytics website,
+     * server to server. Nothing else about the account is sent.
+     *
+     * `ANALYTICS_ORIGIN` must be a bare https origin, because the token is a
+     * bearer credential sent to it. `ANALYTICS_TOKEN` is the website's
+     * `zap_` token, and a refusal never repeats it.
+     */
+    ANALYTICS_ORIGIN: z.preprocess(
+      (value) =>
+        typeof value === "string" && value.trim() !== ""
+          ? value.trim().replace(/\/+$/, "")
+          : undefined,
+      z
+        .string()
+        .refine(isBareHttpsOrigin, "must be an https origin, with no path, query or fragment")
+        .optional(),
+    ),
+    ANALYTICS_WEBSITE_ID: z.preprocess(
+      (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+      z.string().trim().uuid("must be the website's UUID").optional(),
+    ),
+    ANALYTICS_TOKEN: z.preprocess(
+      (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+      z
+        .string()
+        .trim()
+        .regex(/^zap_[0-9a-f]{64}$/, "must be the website's zap_ token")
+        .optional(),
+    ),
   })
   .superRefine((env, context) => {
+    const analytics = ["ANALYTICS_ORIGIN", "ANALYTICS_WEBSITE_ID", "ANALYTICS_TOKEN"] as const;
+    const missing = analytics.filter((name) => env[name] === undefined);
+    if (missing.length > 0 && missing.length < analytics.length) {
+      for (const name of missing) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [name],
+          message: "required when any ANALYTICS_ variable is set",
+        });
+      }
+    }
+
     if (env.AUTH_PROVIDER !== "zitid") return;
     if (!env.ZITID_ISSUER) {
       context.addIssue({
