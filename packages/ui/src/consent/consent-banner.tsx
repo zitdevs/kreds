@@ -21,6 +21,10 @@ export type ConsentBannerProps = {
   | { readonly variant: "privacy-signal"; readonly onClose: () => void }
 );
 
+function focusOnMount(node: HTMLElement | null) {
+  node?.focus();
+}
+
 /**
  * The consent banner. Presentational: it says what Clarity does and reports
  * the answer, and knows nothing about storage or scripts.
@@ -51,7 +55,8 @@ export function ConsentBanner(props: ConsentBannerProps) {
         <h2
           id={titleId}
           tabIndex={-1}
-          autoFocus={takeFocus}
+          // `autoFocus` only works on form controls in React, so a ref does it.
+          ref={takeFocus ? focusOnMount : undefined}
           className="text-ink text-sm font-semibold focus-visible:outline-none"
         >
           Cookies for Microsoft Clarity
