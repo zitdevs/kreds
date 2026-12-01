@@ -4,6 +4,8 @@ import { Button, GitHub } from "@kreds/ui";
 import { Notice } from "@/components/notice";
 import { api } from "@/lib/site";
 
+import { SIGN_IN_PROBLEMS, type SignInProblem } from "./sign-in-problem";
+
 /**
  * The signed-out view. Presentational: whether anyone is signed in is decided
  * by `Home`, which owns the session.
@@ -13,10 +15,23 @@ import { api } from "@/lib/site";
  * module the API takes the recorded version from, so what is shown here is
  * what the API records the person agreed to.
  */
-export function SignIn({ sessionEnded = false }: { sessionEnded?: boolean }) {
+export function SignIn({
+  sessionEnded = false,
+  problem = null,
+}: {
+  sessionEnded?: boolean;
+  problem?: SignInProblem | null;
+}) {
+  const shown = problem ? SIGN_IN_PROBLEMS[problem] : null;
   return (
     <div className="max-w-md">
-      {sessionEnded ? (
+      {shown ? (
+        <div role="alert" className="mb-8">
+          <Notice tone={problem === "cancelled" ? "info" : "error"} title={shown.title}>
+            {shown.body}
+          </Notice>
+        </div>
+      ) : sessionEnded ? (
         <div role="status" className="mb-8">
           <Notice>Your session ended. Sign in again to pick up where you left off.</Notice>
         </div>

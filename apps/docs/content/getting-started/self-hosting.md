@@ -148,6 +148,17 @@ Fill in `.env`. Every value, and what it is for:
 | `KREDS_SUPERADMINS` | unset   | Comma-separated GitHub logins that bypass team admin checks on this instance.                                     |
 | `PORT`              | `3000`  | Host port the container binds to.                                                                                 |
 
+### Sign-in provider
+
+A self-hosted instance signs in with GitHub directly and never talks to anyone
+else. Leave these unset.
+
+| Variable         | Default  | Notes                                                                                                       |
+| ---------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `AUTH_PROVIDER`  | `github` | `zitid` sends sign-in through a ZitID environment first. Your OAuth App above is still required either way. |
+| `ZITID_ISSUER`   | unset    | Required with `zitid`: the environment's auth base, `https://<auth domain>/e/<environment id>/auth`.        |
+| `ZITID_AUDIENCE` | unset    | Required with `zitid`: the environment id, the `aud` of its tokens.                                         |
+
 ## 5. Start it
 
 ```bash

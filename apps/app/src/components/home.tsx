@@ -10,14 +10,16 @@ import { fetchSession, type SessionUser } from "@/lib/session";
 import { api } from "@/lib/site";
 
 import { SignIn } from "./sign-in";
+import { signInProblemFrom, type SignInProblem } from "./sign-in-problem";
 
 /** Query flags the API appends when it sends the browser back here. */
-const FLAGS = ["welcome", "signin", "grant"] as const;
+const FLAGS = ["welcome", "signin", "grant", "error"] as const;
 const GRANTS: readonly string[] = ["private", "public-only", "none", "cancelled"];
 
 interface Arrival {
   readonly returning: boolean;
   readonly grant: GrantOutcome | null;
+  readonly problem: SignInProblem | null;
 }
 
 type Session =
@@ -64,6 +66,7 @@ function HomeInner() {
     return {
       returning: params.get("welcome") === "returning",
       grant: grant !== null && GRANTS.includes(grant) ? (grant as GrantOutcome) : null,
+      problem: signInProblemFrom(params.get("signin"), params.get("error")),
     };
   });
 
@@ -99,7 +102,9 @@ function HomeInner() {
   }
 
   if (session.status === "checking") return <Checking />;
-  if (session.status === "signed-out") return <SignIn sessionEnded={session.ended} />;
+  if (session.status === "signed-out") {
+    return <SignIn sessionEnded={session.ended} problem={arrival.problem} />;
+  }
   return (
     <Dashboard
       user={session.user}
