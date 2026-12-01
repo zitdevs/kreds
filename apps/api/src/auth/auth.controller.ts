@@ -3,16 +3,23 @@ import {
   Controller,
   Get,
   Inject,
+  NotFoundException,
   Optional,
   Post,
   Query,
   Req,
   Res,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import type { Request, Response } from "express";
 
-import { Authorizations, Consents, IdentityRepository } from "@kreds/database";
+import {
+  Authorizations,
+  Consents,
+  IdentityRepository,
+  ZitidLinkConflictError,
+} from "@kreds/database";
 import { gitHubUserId, PUBLIC_ACTIVITY_CONSENT } from "@kreds/domain";
 
 import type { Env } from "../config/env.js";
@@ -23,6 +30,13 @@ import {
   SessionService,
   type OAuthState,
 } from "./session.service.js";
+import { ZitidAccountNotLinkedError, ZitidRejectedError, ZitidService } from "./zitid.service.js";
+
+/** How the GitHub leg of a sign-in ended. */
+type SignInOutcome =
+  | { readonly kind: "signed-in"; readonly hadPriorHistory: boolean }
+  | { readonly kind: "mismatch" }
+  | { readonly kind: "conflict" };
 
 interface SessionUser {
   readonly id: string;
@@ -48,6 +62,12 @@ interface SessionUser {
 @Controller("auth")
 export class AuthController {
   private readonly appUrl: string;
+  /**
+   * `true` when the instance signs in through ZitID first. The GitHub leg is
+   * then reachable only from the ZitID leg, and still runs through Kreds' own
+   * OAuth App, which is what proves the GitHub identity.
+   */
+  private readonly throughZitid: boolean;
 
   constructor(
     private readonly oauth: GitHubOAuthService,
@@ -59,8 +79,10 @@ export class AuthController {
     // the dashboard reading is not available here.
     @Optional() @Inject(Authorizations) private readonly authorizations: Authorizations | null,
     private readonly consents: Consents,
+    private readonly zitid?: ZitidService,
   ) {
     this.appUrl = config.get("KREDS_APP_URL", { infer: true });
+    this.throughZitid = config.get("AUTH_PROVIDER", { infer: true }) === "zitid";
   }
 
   /**
@@ -70,8 +92,69 @@ export class AuthController {
    */
   @Get("github")
   start(@Res() response: Response): void {
+    if (this.throughZitid && this.zitid) {
+      const state = this.sessions.issueState(
+        response,
+        "ZITID_SIGN_IN",
+        PUBLIC_ACTIVITY_CONSENT.version,
+      );
+      response.redirect(this.zitid.socialStartUrl(state));
+      return;
+    }
     const state = this.sessions.issueState(response, "SIGN_IN", PUBLIC_ACTIVITY_CONSENT.version);
     response.redirect(this.oauth.authorizeUrl(state));
+  }
+
+  /**
+   * ZitID sends the person back here with a one-time token.
+   *
+   * What ZitID says is checked with ZitID directly, server to server, and the
+   * ZitID session is ended. Then the person goes through Kreds' own GitHub
+   * authorize, exactly as a direct sign-in does, with a state that carries the
+   * ZitID user and the GitHub account ZitID linked. That second leg is what
+   * proves the identity (Law XXXV) and grants public-activity reading; ZitID's
+   * own GitHub grant is never used for either.
+   */
+  @Get("callback/zitid")
+  async zitidCallback(
+    @Req() request: Request,
+    @Res() response: Response,
+    @Query("state") state?: string,
+    @Query("ott") ott?: string,
+  ): Promise<void> {
+    if (!this.throughZitid || !this.zitid) throw new NotFoundException();
+
+    const cookies = request.cookies as Record<string, string | undefined> | undefined;
+    const opened = this.sessions.consumeState(
+      response,
+      cookies?.[OAUTH_STATE_COOKIE],
+      state,
+      "ZITID_SIGN_IN",
+    );
+    if (!opened) {
+      throw new BadRequestException("This sign-in link is stale. Start again from Kreds.");
+    }
+    if (!ott) throw new BadRequestException("ZitID did not return a sign-in token.");
+
+    let signedIn;
+    try {
+      signedIn = await this.zitid.resolveSignIn(ott);
+    } catch (error) {
+      if (error instanceof ZitidAccountNotLinkedError) {
+        response.redirect(`${this.appUrl}/?signin=account_not_linked`);
+        return;
+      }
+      if (error instanceof ZitidRejectedError) {
+        throw new UnauthorizedException("ZitID could not confirm the sign-in.");
+      }
+      throw error;
+    }
+
+    const next = this.sessions.issueState(response, "SIGN_IN", opened.consentVersion ?? undefined, {
+      zitidUserId: signedIn.zitidUserId,
+      expectedGitHubUserId: signedIn.expectedGitHubUserId,
+    });
+    response.redirect(this.oauth.authorizeUrl(next));
   }
 
   /**
@@ -98,32 +181,59 @@ export class AuthController {
 
     const cookies = request.cookies as Record<string, string | undefined> | undefined;
     const opened = this.sessions.consumeState(response, cookies?.[OAUTH_STATE_COOKIE], state);
-    if (!opened) {
+    // Under ZitID the GitHub leg only completes a ZitID leg. A plain state can
+    // only predate the switch, and is as stale as any other.
+    if (!opened || (this.throughZitid && !opened.zitid)) {
       throw new BadRequestException("This sign-in link is stale. Start again from Kreds.");
     }
     if (!code) throw new BadRequestException("GitHub did not return an authorization code.");
+    const link = opened.zitid;
 
-    const hadPriorHistory = await this.oauth.withSignInGrant(code, async (profile, grant) => {
-      const { user, hadPriorHistory } = await this.identities.claim({
-        gitHubUserId: profile.gitHubUserId,
-        login: profile.login,
-        displayName: profile.displayName,
-        email: profile.email,
-        avatarUrl: profile.avatarUrl,
-      });
+    const outcome = await this.oauth.withSignInGrant(
+      code,
+      async (profile, grant): Promise<SignInOutcome> => {
+        // GitHub, asked through Kreds' own app, is the evidence. If it names
+        // somebody other than the account ZitID linked, nobody signs in and
+        // the grant is dropped unstored.
+        if (link && profile.gitHubUserId !== link.expectedGitHubUserId) return { kind: "mismatch" };
 
-      this.sessions.issueSession(response, {
-        userId: user.id,
-        gitHubUserId: profile.gitHubUserId,
-      });
+        const gitHubProfile = {
+          gitHubUserId: profile.gitHubUserId,
+          login: profile.login,
+          displayName: profile.displayName,
+          email: profile.email,
+          avatarUrl: profile.avatarUrl,
+        };
+        let claimed;
+        try {
+          claimed = link
+            ? await this.identities.claimWithZitid({
+                zitidUserId: link.zitidUserId,
+                profile: gitHubProfile,
+              })
+            : await this.identities.claim(gitHubProfile);
+        } catch (error) {
+          if (error instanceof ZitidLinkConflictError) return { kind: "conflict" };
+          throw error;
+        }
 
-      await this.keepPublicActivityGrant(user.id, grant, opened);
-      return hadPriorHistory;
-    });
+        this.sessions.issueSession(response, {
+          userId: claimed.user.id,
+          gitHubUserId: profile.gitHubUserId,
+        });
 
+        await this.keepPublicActivityGrant(claimed.user.id, grant, opened);
+        return { kind: "signed-in", hadPriorHistory: claimed.hadPriorHistory };
+      },
+    );
+
+    if (outcome.kind !== "signed-in") {
+      response.redirect(`${this.appUrl}/?signin=${outcome.kind}`);
+      return;
+    }
     // 09: Identity, "Your Kreds history starts before your Kreds account does."
     // The product shows a different first screen when work was already waiting.
-    response.redirect(`${this.appUrl}/?welcome=${hadPriorHistory ? "returning" : "new"}`);
+    response.redirect(`${this.appUrl}/?welcome=${outcome.hadPriorHistory ? "returning" : "new"}`);
   }
 
   /**
