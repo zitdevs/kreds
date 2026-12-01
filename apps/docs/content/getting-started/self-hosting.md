@@ -159,6 +159,34 @@ else. Leave these unset.
 | `ZITID_ISSUER`   | unset    | Required with `zitid`: the environment's auth base, `https://<auth domain>/e/<environment id>/auth`.        |
 | `ZITID_AUDIENCE` | unset    | Required with `zitid`: the environment id, the `aud` of its tokens.                                         |
 
+### Product analytics
+
+Off by default, and a self-hosted instance should leave it off: with these
+unset, Kreds loads no analytics script and sends nothing anywhere. They exist
+for the hosted instance, which reports product usage to ZitDevs Analytics.
+
+When all three API variables are set, a sign-in through ZitID registers the
+person's pseudonymous Distinct ID and ZitID user id with the analytics website,
+server to server. Sign-ins with GitHub directly are never identified. The
+browser only receives the Distinct ID, which is `kreds:` followed by 40 hex
+characters of SHA-256 over the website id and the ZitID user id.
+
+| Variable               | Default | Notes                                                              |
+| ---------------------- | ------- | ------------------------------------------------------------------ |
+| `ANALYTICS_ORIGIN`     | unset   | API. The analytics service's https origin, with no path.           |
+| `ANALYTICS_WEBSITE_ID` | unset   | API. The analytics website's UUID.                                 |
+| `ANALYTICS_TOKEN`      | unset   | API. The website's `zap_` token. A secret: never log or commit it. |
+
+All three or none: setting only some stops the API at boot.
+
+The app has its own build-time variable, `NEXT_PUBLIC_ANALYTICS_WEBSITE_ID`,
+the same UUID. Without it the app loads no tracker. With it, the app loads the
+tracker from `analytics.zitdevs.com`, except for visitors whose browser sends
+Do Not Track or Global Privacy Control, and reports page views with ids in
+paths replaced, no query strings and no event data.
+
+If you turn this on for your own instance, your privacy notice must say so.
+
 ## 5. Start it
 
 ```bash

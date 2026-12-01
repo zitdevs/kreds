@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 
 import { Dashboard } from "@/features/dashboard/dashboard";
 import type { GrantOutcome } from "@/features/dashboard/types";
+import { reportAnalyticsIdentity } from "@/lib/analytics";
 import { requestJson } from "@/lib/http";
 import { fetchSession, type SessionUser } from "@/lib/session";
 import { api } from "@/lib/site";
@@ -98,6 +99,8 @@ function HomeInner() {
       // is still valid and a reload shows the dashboard again, which is the
       // truth rather than a pretence that needs undoing.
     }
+    // Later page views in this tab belong to nobody.
+    reportAnalyticsIdentity(null);
     setSession({ status: "signed-out", ended: false });
   }
 
