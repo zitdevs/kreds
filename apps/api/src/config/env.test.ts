@@ -154,3 +154,56 @@ describe("the Kreds Network connection", () => {
     ).toThrow(expect.objectContaining({ message: expect.not.stringContaining("s3cret-token") }));
   });
 });
+
+describe("the sign-in provider", () => {
+  const ZITID = {
+    AUTH_PROVIDER: "zitid",
+    ZITID_ISSUER: "https://auth.kreds.sh/e/env_123/auth",
+    ZITID_AUDIENCE: "env_123",
+  };
+
+  /**
+   * Law XII: self-hosting needs no network, and no third party either. An
+   * instance that says nothing signs in with GitHub directly and never talks
+   * to ZitID.
+   */
+  it("defaults to GitHub directly, with no ZitID settings", () => {
+    const env = validateEnv({ ...REQUIRED });
+    expect(env.AUTH_PROVIDER).toBe("github");
+    expect(env.ZITID_ISSUER).toBeUndefined();
+  });
+
+  it("reads ZitID settings, without a trailing slash on the issuer", () => {
+    const env = validateEnv({ ...REQUIRED, ...ZITID, ZITID_ISSUER: `${ZITID.ZITID_ISSUER}/` });
+    expect(env.AUTH_PROVIDER).toBe("zitid");
+    expect(env.ZITID_ISSUER).toBe(ZITID.ZITID_ISSUER);
+    expect(env.ZITID_AUDIENCE).toBe("env_123");
+  });
+
+  it("refuses ZitID without an issuer or an audience, naming both", () => {
+    expect(() => validateEnv({ ...REQUIRED, AUTH_PROVIDER: "zitid" })).toThrow(
+      /ZITID_ISSUER[\s\S]*ZITID_AUDIENCE/,
+    );
+  });
+
+  it("refuses an unknown provider", () => {
+    expect(() => validateEnv({ ...REQUIRED, AUTH_PROVIDER: "google" })).toThrow(/AUTH_PROVIDER/);
+  });
+
+  /** Kreds' own OAuth App still proves the GitHub identity under ZitID. */
+  it("still requires Kreds' own GitHub OAuth App under ZitID", () => {
+    expect(() => validateEnv({ ...without("AUTH_GITHUB_ID"), ...ZITID })).toThrow(/AUTH_GITHUB_ID/);
+  });
+
+  /** The tokens are signed with ZitID's keys; a plain-HTTP issuer could be impersonated. */
+  it("refuses a plain-HTTP issuer in production", () => {
+    expect(() =>
+      validateEnv({
+        ...REQUIRED,
+        ...ZITID,
+        NODE_ENV: "production",
+        ZITID_ISSUER: "http://auth.kreds.sh/e/env_123/auth",
+      }),
+    ).toThrow(/ZITID_ISSUER/);
+  });
+});

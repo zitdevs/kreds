@@ -257,3 +257,59 @@ describe("OAuth state carries the consent version the server chose", () => {
     expect(service.consumeState(fakeResponse().response, forged, nonce)).toBeNull();
   });
 });
+
+/**
+ * Signing in through ZitID is two round trips: one to ZitID, then Kreds' own
+ * to GitHub. Each has its own sealed state, and what the first learned travels
+ * to the second inside the seal.
+ */
+describe("OAuth state for a sign-in through ZitID", () => {
+  const LINK = { zitidUserId: "8a6f1f0e-5b1a-4c7e-9a43-0d6b9b6f0001", expectedGitHubUserId: 4242 };
+
+  it("completes the ZitID leg only with a ZitID state", () => {
+    const service = serviceFor();
+    const issuing = fakeResponse();
+    const nonce = service.issueState(issuing.response, "ZITID_SIGN_IN", "public-activity-v1");
+    const cookie = issuing.cookies.get(OAUTH_STATE_COOKIE)?.value;
+
+    expect(service.consumeState(fakeResponse().response, cookie, nonce)).toBeNull();
+    expect(service.consumeState(fakeResponse().response, cookie, nonce, "ZITID_SIGN_IN")).toEqual({
+      purpose: "ZITID_SIGN_IN",
+      consentVersion: "public-activity-v1",
+    });
+  });
+
+  it("carries the ZitID user and the expected GitHub identity to the GitHub leg", () => {
+    const service = serviceFor();
+    const issuing = fakeResponse();
+    const nonce = service.issueState(issuing.response, "SIGN_IN", "public-activity-v1", LINK);
+    const cookie = issuing.cookies.get(OAUTH_STATE_COOKIE)?.value;
+
+    expect(service.consumeState(fakeResponse().response, cookie, nonce)?.zitid).toEqual(LINK);
+  });
+
+  it("carries no link for a plain GitHub sign-in", () => {
+    const service = serviceFor();
+    const issuing = fakeResponse();
+    const nonce = service.issueState(issuing.response, "SIGN_IN", "public-activity-v1");
+    const cookie = issuing.cookies.get(OAUTH_STATE_COOKIE)?.value;
+
+    expect(service.consumeState(fakeResponse().response, cookie, nonce)?.zitid).toBeUndefined();
+  });
+
+  /** The expected GitHub id is what stops a different account finishing the sign-in. */
+  it("refuses a state whose expected GitHub identity was edited", () => {
+    const service = serviceFor();
+    const issuing = fakeResponse();
+    const nonce = service.issueState(issuing.response, "SIGN_IN", "public-activity-v1", LINK);
+    const cookie = issuing.cookies.get(OAUTH_STATE_COOKIE)?.value ?? "";
+    const [body, signature] = cookie.split(".");
+    const edited = JSON.parse(Buffer.from(body ?? "", "base64url").toString()) as {
+      zitid: { expectedGitHubUserId: number };
+    };
+    edited.zitid.expectedGitHubUserId = 9999;
+    const forged = `${Buffer.from(JSON.stringify(edited)).toString("base64url")}.${signature}`;
+
+    expect(service.consumeState(fakeResponse().response, forged, nonce)).toBeNull();
+  });
+});

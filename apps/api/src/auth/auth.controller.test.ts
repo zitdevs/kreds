@@ -1,12 +1,20 @@
-import { BadRequestException } from "@nestjs/common";
+import {
+  BadRequestException,
+  Logger,
+  NotFoundException,
+  UnauthorizedException,
+} from "@nestjs/common";
 import type { Request, Response } from "express";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { exportJWK, generateKeyPair, SignJWT, type JWK } from "jose";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { ZitidLinkConflictError } from "@kreds/database";
 import { PUBLIC_ACTIVITY_CONSENT } from "@kreds/domain";
 
 import { AuthController } from "./auth.controller.js";
 import { GitHubOAuthService } from "./github-oauth.service.js";
 import { OAUTH_STATE_COOKIE, SESSION_COOKIE, SessionService } from "./session.service.js";
+import { ZitidService } from "./zitid.service.js";
 
 const ENV: Record<string, string> = {
   AUTH_SECRET: "a".repeat(48),
@@ -282,5 +290,526 @@ describe("completing sign-in", () => {
 
     expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?signin=cancelled");
     expect(h.consents.record).not.toHaveBeenCalled();
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* Signing in through ZitID                                                 */
+/* ------------------------------------------------------------------------ */
+
+const ISSUER = "https://auth.kreds.sh/e/env_123/auth";
+const AUDIENCE = "env_123";
+const ZITID_USER = "8a6f1f0e-5b1a-4c7e-9a43-0d6b9b6f0001";
+const OTT = "ott-handed-by-zitid";
+const ZITID_SESSION = "zitid-session-token";
+const KID = "zitid-key-1";
+
+const ZITID_ENV: Record<string, string> = {
+  ...ENV,
+  AUTH_PROVIDER: "zitid",
+  ZITID_ISSUER: ISSUER,
+  ZITID_AUDIENCE: AUDIENCE,
+};
+const zitidConfig = { get: (key: string) => ZITID_ENV[key] } as never;
+
+let keys: Awaited<ReturnType<typeof generateKeyPair>>;
+let jwk: JWK;
+
+beforeAll(async () => {
+  keys = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+  jwk = { ...(await exportJWK(keys.publicKey)), kid: KID, alg: "EdDSA", use: "sig" };
+});
+
+interface TokenOverrides {
+  readonly issuer?: string;
+  readonly audience?: string;
+  readonly subject?: string;
+  readonly expiresAt?: number;
+}
+
+/** A token as ZitID's environment would sign it, with whatever the test changes. */
+function zitidToken(over: TokenOverrides = {}): Promise<string> {
+  return new SignJWT({ email: "isaac@example.com", email_verified: true })
+    .setProtectedHeader({ alg: "EdDSA", kid: KID })
+    .setIssuer(over.issuer ?? ISSUER)
+    .setAudience(over.audience ?? AUDIENCE)
+    .setSubject(over.subject ?? ZITID_USER)
+    .setIssuedAt()
+    .setExpirationTime(over.expiresAt ?? Math.floor(Date.now() / 1000) + 900)
+    .sign(keys.privateKey);
+}
+
+interface FakeZitid {
+  /** What `/token` answers with. Defaults to a valid token. */
+  readonly token?: () => Promise<string>;
+  /** The linked accounts `/list-accounts` returns. Defaults to one GitHub account, Isaac's. */
+  readonly accounts?: readonly { providerId: string; accountId: string }[];
+  /** The GitHub id Kreds' own OAuth App reports. Defaults to Isaac. */
+  readonly gitHubUser?: number;
+}
+
+/**
+ * ZitID's environment and GitHub, answering through one mocked `fetch`. Each
+ * request is recorded with its options, so tests can check how Kreds called.
+ */
+function zitidAndGitHub(fake: FakeZitid = {}) {
+  const calls: { url: string; init: RequestInit | undefined }[] = [];
+  const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    const bearer = new Headers(init?.headers).get("authorization");
+
+    if (url === `${ISSUER}/one-time-token/verify`) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { token?: string };
+      if (body.token !== OTT) {
+        return new Response(JSON.stringify({ message: "Invalid token" }), { status: 400 });
+      }
+      return new Response(
+        JSON.stringify({ session: { token: ZITID_SESSION }, user: { id: ZITID_USER } }),
+        { status: 200 },
+      );
+    }
+    if (url === `${ISSUER}/token`) {
+      if (bearer !== `Bearer ${ZITID_SESSION}`) return new Response("{}", { status: 401 });
+      return new Response(JSON.stringify({ token: await (fake.token ?? zitidToken)() }), {
+        status: 200,
+      });
+    }
+    if (url === `${ISSUER}/jwks`) {
+      return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 });
+    }
+    if (url === `${ISSUER}/list-accounts`) {
+      if (bearer !== `Bearer ${ZITID_SESSION}`) return new Response("[]", { status: 401 });
+      const accounts = fake.accounts ?? [{ providerId: "github", accountId: String(ISAAC) }];
+      return new Response(JSON.stringify(accounts.map((a, i) => ({ id: `acc-${i}`, ...a }))), {
+        status: 200,
+      });
+    }
+    if (url === `${ISSUER}/sign-out`) {
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (url.includes("/login/oauth/access_token")) {
+      return new Response(
+        JSON.stringify({ access_token: "gho_signin", token_type: "bearer", scope: SIGN_IN_SCOPES }),
+        { status: 200 },
+      );
+    }
+    if (url === "https://api.github.com/user") {
+      return new Response(JSON.stringify({ id: fake.gitHubUser ?? ISAAC, login: "isaac" }), {
+        status: 200,
+      });
+    }
+    throw new Error(`unexpected request to ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const called = (path: string) => calls.filter((call) => call.url === `${ISSUER}${path}`);
+  return { fetchMock, calls, called };
+}
+
+function zitidHarness() {
+  const sessions = new SessionService(zitidConfig);
+  const oauth = new GitHubOAuthService(zitidConfig);
+  const zitid = new ZitidService(zitidConfig);
+  const authorizations = { grant: vi.fn(async () => undefined) };
+  const consents = { record: vi.fn(async () => undefined) };
+  const identities = {
+    claim: vi.fn(async () => ({ user: { id: "user-isaac" }, hadPriorHistory: false })),
+    claimWithZitid: vi.fn(async () => ({ user: { id: "user-isaac" }, hadPriorHistory: false })),
+  };
+  const controller = new AuthController(
+    oauth,
+    sessions,
+    identities as never,
+    zitidConfig,
+    authorizations as never,
+    consents as never,
+    zitid,
+  );
+  return { controller, sessions, authorizations, consents, identities };
+}
+
+type ZitidHarness = ReturnType<typeof zitidHarness>;
+
+/** The browser leaving for ZitID, and what ZitID sends back to the callback. */
+function sentToZitid(h: ZitidHarness) {
+  const started = fakeResponse();
+  h.controller.start(started.response);
+  const location = new URL(started.redirect.mock.calls[0]?.[0] as string);
+  const callback = new URL(location.searchParams.get("callbackURL") as string);
+  return {
+    location,
+    callback,
+    request: {
+      cookies: { [OAUTH_STATE_COOKIE]: started.cookies.get(OAUTH_STATE_COOKIE) },
+    } as unknown as Request,
+    state: callback.searchParams.get("state") as string,
+  };
+}
+
+/** The ZitID leg completed: the browser on its way to Kreds' own GitHub authorize. */
+async function backFromZitid(h: ZitidHarness) {
+  const { request, state } = sentToZitid(h);
+  const response = fakeResponse();
+  await h.controller.zitidCallback(request, response.response, state, OTT);
+  const location = new URL(response.redirect.mock.calls[0]?.[0] as string);
+  return {
+    location,
+    request: {
+      cookies: { [OAUTH_STATE_COOKIE]: response.cookies.get(OAUTH_STATE_COOKIE) },
+    } as unknown as Request,
+    state: location.searchParams.get("state") as string,
+  };
+}
+
+describe("starting sign-in through ZitID", () => {
+  it("sends the browser to ZitID's GitHub sign-in, not to GitHub", () => {
+    const h = zitidHarness();
+    const { location, callback, state } = sentToZitid(h);
+
+    expect(`${location.origin}${location.pathname}`).toBe(`${ISSUER}/social/start`);
+    expect(location.searchParams.get("provider")).toBe("github");
+    expect(`${callback.origin}${callback.pathname}`).toBe(
+      "https://api.kreds.sh/auth/callback/zitid",
+    );
+    expect(state).toBeTruthy();
+    expect(location.searchParams.get("errorCallbackURL")).toBe(
+      "https://app.kreds.sh/?signin=zitid",
+    );
+  });
+
+  it("seals a ZitID state, with the consent version, that a GitHub callback refuses", () => {
+    const h = zitidHarness();
+    const { request, state } = sentToZitid(h);
+    const cookie = (request.cookies as Record<string, string>)[OAUTH_STATE_COOKIE];
+
+    expect(h.sessions.consumeState(fakeResponse().response, cookie, state)).toBeNull();
+    expect(
+      h.sessions.consumeState(fakeResponse().response, cookie, state, "ZITID_SIGN_IN")
+        ?.consentVersion,
+    ).toBe(PUBLIC_ACTIVITY_CONSENT.version);
+  });
+});
+
+describe("coming back from ZitID", () => {
+  it("confirms the ZitID user, signs ZitID out, and asks GitHub through Kreds' own app", async () => {
+    const zitid = zitidAndGitHub();
+    const h = zitidHarness();
+
+    const { location, request, state } = await backFromZitid(h);
+
+    expect(`${location.origin}${location.pathname}`).toBe(
+      "https://github.com/login/oauth/authorize",
+    );
+    expect(location.searchParams.get("client_id")).toBe("Ov23liEXAMPLE");
+    expect(location.searchParams.get("scope")).toBe("read:user read:org");
+    expect(location.searchParams.get("redirect_uri")).toBe(
+      "https://api.kreds.sh/auth/callback/github",
+    );
+    // Kreds' cookie is the only session: ZitID's is ended straight away.
+    expect(zitid.called("/sign-out")).toHaveLength(1);
+    expect(new Headers(zitid.called("/sign-out")[0]?.init?.headers).get("authorization")).toBe(
+      `Bearer ${ZITID_SESSION}`,
+    );
+
+    const cookie = (request.cookies as Record<string, string>)[OAUTH_STATE_COOKIE];
+    expect(h.sessions.consumeState(fakeResponse().response, cookie, state)).toEqual({
+      purpose: "SIGN_IN",
+      consentVersion: PUBLIC_ACTIVITY_CONSENT.version,
+      zitid: { zitidUserId: ZITID_USER, expectedGitHubUserId: ISAAC },
+    });
+  });
+
+  it("never follows a redirect and never waits forever on ZitID", async () => {
+    const zitid = zitidAndGitHub();
+    await backFromZitid(zitidHarness());
+
+    const toZitid = zitid.calls.filter(
+      (call) => call.url.startsWith(ISSUER) && !call.url.endsWith("/jwks"),
+    );
+    expect(toZitid.length).toBeGreaterThanOrEqual(4);
+    for (const call of toZitid) {
+      expect(call.init?.redirect, call.url).toBe("error");
+      expect(call.init?.signal, call.url).toBeInstanceOf(AbortSignal);
+    }
+  });
+
+  it("never writes a ZitID token to the logs", async () => {
+    zitidAndGitHub({ accounts: [] });
+    const warn = vi.spyOn(Logger.prototype, "warn");
+    const error = vi.spyOn(Logger.prototype, "error");
+    const h = zitidHarness();
+    const { request, state } = sentToZitid(h);
+    await h.controller.zitidCallback(request, fakeResponse().response, state, OTT);
+
+    const logged = JSON.stringify([...warn.mock.calls, ...error.mock.calls]);
+    for (const secret of [OTT, ZITID_SESSION]) expect(logged).not.toContain(secret);
+  });
+
+  it("refuses a stale state before calling ZitID", async () => {
+    const zitid = zitidAndGitHub();
+    const h = zitidHarness();
+    const { request } = sentToZitid(h);
+
+    await expect(
+      h.controller.zitidCallback(request, fakeResponse().response, "attacker-state", OTT),
+    ).rejects.toThrow(BadRequestException);
+    await expect(
+      h.controller.zitidCallback(
+        { cookies: {} } as unknown as Request,
+        fakeResponse().response,
+        "anything",
+        OTT,
+      ),
+    ).rejects.toThrow(BadRequestException);
+    expect(zitid.fetchMock).not.toHaveBeenCalled();
+  });
+
+  /** A GitHub sign-in state cannot be replayed as the ZitID leg. */
+  it("refuses a state issued for the GitHub leg", async () => {
+    const zitid = zitidAndGitHub();
+    const h = zitidHarness();
+    const issuing = fakeResponse();
+    const state = h.sessions.issueState(issuing.response, "SIGN_IN", "public-activity-v1");
+    const request = {
+      cookies: { [OAUTH_STATE_COOKIE]: issuing.cookies.get(OAUTH_STATE_COOKIE) },
+    } as unknown as Request;
+
+    await expect(
+      h.controller.zitidCallback(request, fakeResponse().response, state, OTT),
+    ).rejects.toThrow(BadRequestException);
+    expect(zitid.fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a forged one-time token, and asks GitHub nothing", async () => {
+    const zitid = zitidAndGitHub();
+    const h = zitidHarness();
+    const { request, state } = sentToZitid(h);
+    const response = fakeResponse();
+
+    await expect(
+      h.controller.zitidCallback(request, response.response, state, "forged-ott"),
+    ).rejects.toThrow(UnauthorizedException);
+    expect(response.redirect).not.toHaveBeenCalled();
+    expect(response.cookies.has(OAUTH_STATE_COOKIE)).toBe(false);
+    expect(zitid.called("/token")).toHaveLength(0);
+  });
+
+  it("refuses a callback that carries no one-time token", async () => {
+    zitidAndGitHub();
+    const h = zitidHarness();
+    const { request, state } = sentToZitid(h);
+
+    await expect(
+      h.controller.zitidCallback(request, fakeResponse().response, state, undefined),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  const BAD_TOKENS: readonly [string, () => Promise<string>][] = [
+    ["another issuer", () => zitidToken({ issuer: "https://auth.evil.sh/e/env_123/auth" })],
+    ["another audience", () => zitidToken({ audience: "env_other" })],
+    ["an expired token", () => zitidToken({ expiresAt: Math.floor(Date.now() / 1000) - 60 })],
+    [
+      "a symmetric algorithm",
+      () =>
+        new SignJWT({})
+          .setProtectedHeader({ alg: "HS256", kid: KID })
+          .setIssuer(ISSUER)
+          .setAudience(AUDIENCE)
+          .setSubject(ZITID_USER)
+          .setExpirationTime("15m")
+          .sign(new TextEncoder().encode("s".repeat(32))),
+    ],
+    [
+      "a key ZitID does not publish",
+      async () => {
+        const stranger = await generateKeyPair("EdDSA", { crv: "Ed25519" });
+        return new SignJWT({})
+          .setProtectedHeader({ alg: "EdDSA", kid: KID })
+          .setIssuer(ISSUER)
+          .setAudience(AUDIENCE)
+          .setSubject(ZITID_USER)
+          .setExpirationTime("15m")
+          .sign(stranger.privateKey);
+      },
+    ],
+    ["a token about somebody else", () => zitidToken({ subject: "someone-else" })],
+  ];
+
+  for (const [name, token] of BAD_TOKENS) {
+    it(`refuses ${name}, and still signs the ZitID session out`, async () => {
+      const zitid = zitidAndGitHub({ token });
+      const h = zitidHarness();
+      const { request, state } = sentToZitid(h);
+      const response = fakeResponse();
+
+      await expect(
+        h.controller.zitidCallback(request, response.response, state, OTT),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(response.redirect).not.toHaveBeenCalled();
+      expect(zitid.called("/sign-out")).toHaveLength(1);
+    });
+  }
+
+  const NOT_LINKED: readonly [string, { providerId: string; accountId: string }[]][] = [
+    ["no GitHub account", [{ providerId: "credential", accountId: ZITID_USER }]],
+    [
+      "two GitHub accounts",
+      [
+        { providerId: "github", accountId: String(ISAAC) },
+        { providerId: "github", accountId: "9999" },
+      ],
+    ],
+  ];
+
+  for (const [name, accounts] of NOT_LINKED) {
+    it(`sends a ZitID user with ${name} back to sign-in, asking GitHub nothing`, async () => {
+      const zitid = zitidAndGitHub({ accounts });
+      const h = zitidHarness();
+      const { request, state } = sentToZitid(h);
+      const response = fakeResponse();
+
+      await h.controller.zitidCallback(request, response.response, state, OTT);
+
+      expect(response.redirect).toHaveBeenCalledWith(
+        "https://app.kreds.sh/?signin=account_not_linked",
+      );
+      expect(response.cookies.has(OAUTH_STATE_COOKIE)).toBe(false);
+      expect(zitid.called("/sign-out")).toHaveLength(1);
+    });
+  }
+
+  it("refuses a GitHub account id that is not a GitHub numeric id", async () => {
+    zitidAndGitHub({ accounts: [{ providerId: "github", accountId: "isaac" }] });
+    const h = zitidHarness();
+    const { request, state } = sentToZitid(h);
+
+    await expect(
+      h.controller.zitidCallback(request, fakeResponse().response, state, OTT),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+});
+
+describe("finishing a sign-in that came through ZitID", () => {
+  it("claims through ZitID, signs in, keeps the grant and records consent", async () => {
+    zitidAndGitHub();
+    const h = zitidHarness();
+    const { request, state } = await backFromZitid(h);
+    const { response, redirect, cookies } = fakeResponse();
+
+    await h.controller.callback(request, response, "code-z1", state);
+
+    expect(h.identities.claimWithZitid).toHaveBeenCalledWith({
+      zitidUserId: ZITID_USER,
+      profile: expect.objectContaining({ gitHubUserId: ISAAC, login: "isaac" }),
+    });
+    expect(h.identities.claim).not.toHaveBeenCalled();
+    expect(cookies.has(SESSION_COOKIE)).toBe(true);
+    expect(h.authorizations.grant).toHaveBeenCalledWith(
+      ISAAC,
+      "gho_signin",
+      ["read:org", "read:user"],
+      { keepBroader: true },
+    );
+    expect(h.consents.record).toHaveBeenCalledWith(
+      expect.objectContaining({ version: PUBLIC_ACTIVITY_CONSENT.version }),
+    );
+    expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?welcome=new");
+  });
+
+  /** Law XVII: history earned before the account still greets the person. */
+  it("welcomes back an identity that was already earning", async () => {
+    zitidAndGitHub();
+    const h = zitidHarness();
+    h.identities.claimWithZitid.mockResolvedValueOnce({
+      user: { id: "user-isaac" },
+      hadPriorHistory: true,
+    });
+    const { request, state } = await backFromZitid(h);
+    const { response, redirect } = fakeResponse();
+
+    await h.controller.callback(request, response, "code-z2", state);
+
+    expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?welcome=returning");
+  });
+
+  /**
+   * ZitID said one GitHub account; GitHub, asked through Kreds' own app, says
+   * another. The GitHub answer is the evidence (Law XXXV), and they disagree,
+   * so nobody is signed in and nothing is kept.
+   */
+  it("refuses when GitHub names a different account than ZitID linked", async () => {
+    zitidAndGitHub({ gitHubUser: 9999 });
+    const h = zitidHarness();
+    const { request, state } = await backFromZitid(h);
+    const { response, redirect, cookies } = fakeResponse();
+
+    await h.controller.callback(request, response, "code-z3", state);
+
+    expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?signin=mismatch");
+    expect(cookies.has(SESSION_COOKIE)).toBe(false);
+    expect(h.identities.claimWithZitid).not.toHaveBeenCalled();
+    expect(h.authorizations.grant).not.toHaveBeenCalled();
+    expect(h.consents.record).not.toHaveBeenCalled();
+  });
+
+  it("refuses a link that conflicts with an existing account", async () => {
+    zitidAndGitHub();
+    const h = zitidHarness();
+    h.identities.claimWithZitid.mockRejectedValueOnce(new ZitidLinkConflictError());
+    const { request, state } = await backFromZitid(h);
+    const { response, redirect, cookies } = fakeResponse();
+
+    await h.controller.callback(request, response, "code-z4", state);
+
+    expect(redirect).toHaveBeenCalledWith("https://app.kreds.sh/?signin=conflict");
+    expect(cookies.has(SESSION_COOKIE)).toBe(false);
+    expect(h.authorizations.grant).not.toHaveBeenCalled();
+    expect(h.consents.record).not.toHaveBeenCalled();
+  });
+
+  /** With ZitID switched on, the GitHub leg cannot be reached without the ZitID leg. */
+  it("refuses a plain GitHub sign-in state when ZitID is the provider", async () => {
+    const zitid = zitidAndGitHub();
+    const h = zitidHarness();
+    const issuing = fakeResponse();
+    const state = h.sessions.issueState(issuing.response, "SIGN_IN", "public-activity-v1");
+    const request = {
+      cookies: { [OAUTH_STATE_COOKIE]: issuing.cookies.get(OAUTH_STATE_COOKIE) },
+    } as unknown as Request;
+
+    await expect(
+      h.controller.callback(request, fakeResponse().response, "code-z5", state),
+    ).rejects.toThrow(BadRequestException);
+    expect(zitid.fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("an instance that signs in with GitHub directly", () => {
+  it("has no ZitID callback", async () => {
+    const fetchMock = gitHub();
+    const h = harness();
+
+    await expect(
+      h.controller.zitidCallback(
+        { cookies: {} } as unknown as Request,
+        fakeResponse().response,
+        "state",
+        OTT,
+      ),
+    ).rejects.toThrow(NotFoundException);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("never claims through ZitID", async () => {
+    gitHub();
+    const h = harness();
+    const claimWithZitid = vi.fn();
+    Object.assign(h.identities, { claimWithZitid });
+    const { request, state } = startedBy(h);
+
+    await h.controller.callback(request, fakeResponse().response, "code-g1", state);
+
+    expect(h.identities.claim).toHaveBeenCalled();
+    expect(claimWithZitid).not.toHaveBeenCalled();
   });
 });

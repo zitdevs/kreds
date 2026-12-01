@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import {
   fromDate,
   gitHubLogin,
@@ -66,6 +66,41 @@ export interface Account {
   readonly identity: GitHubIdentity;
   /** Mirrored from GitHub, so it can be absent. */
   readonly avatarUrl: string | null;
+  /**
+   * The ZitID user this account signs in as, or `null` for one that has only
+   * ever signed in through GitHub directly. Server-side only.
+   */
+  readonly zitidUserId: string | null;
+}
+
+/** What a ZitID sign-in hands to `claimWithZitid`. */
+export interface ZitidClaim {
+  /** The verified `sub` of the ZitID token. */
+  readonly zitidUserId: string;
+  /** What GitHub itself said, through Kreds' own OAuth App, about who signed in. */
+  readonly profile: GitHubProfile;
+}
+
+/**
+ * The ZitID user and the GitHub identity disagree with what is already linked:
+ * the ZitID user belongs to another GitHub identity, or the account already
+ * belongs to another ZitID user. Nothing was written.
+ */
+export class ZitidLinkConflictError extends Error {
+  constructor() {
+    super("This ZitID account is linked to a different Kreds account.");
+    this.name = "ZitidLinkConflictError";
+  }
+}
+
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
+
+/** Postgres' `unique_violation`, whether or not the driver error was wrapped. */
+function isUniqueViolation(error: unknown): boolean {
+  for (let current: unknown = error; current instanceof Error; current = current.cause) {
+    if ((current as { code?: unknown }).code === "23505") return true;
+  }
+  return false;
 }
 
 export class IdentityRepository {
@@ -99,6 +134,7 @@ export class IdentityRepository {
       },
       identity: toDomain(row.identity),
       avatarUrl: row.identity.avatarUrl,
+      zitidUserId: row.account.zitidUserId,
     };
   }
 
@@ -206,90 +242,156 @@ export class IdentityRepository {
    * lost its history.
    */
   async claim(profile: GitHubProfile): Promise<ClaimResult> {
-    return this.db.transaction(async (tx) => {
-      const [existing] = await tx
-        .select()
+    return this.db.transaction((tx) => this.claimIn(tx, profile));
+  }
+
+  /**
+   * `claim`, for a sign-in that came through ZitID, and the link between the
+   * ZitID user and the account, in one transaction.
+   *
+   * The GitHub id is still the identity (09: Identity). The ZitID user id is a
+   * second key on the account, written once and checked on every sign-in
+   * after:
+   *
+   * - an account already linked to this ZitID user must be the one that holds
+   *   this GitHub identity, or the sign-in is refused;
+   * - otherwise the identity is claimed exactly as `claim` does, and the link
+   *   is written where the account has none;
+   * - an account already linked to a different ZitID user is refused.
+   *
+   * Never links by email: an address is contact, and GitHub lets people change
+   * it. A refusal throws `ZitidLinkConflictError` and writes nothing.
+   *
+   * Two first sign-ins racing for the same person both try to write the link;
+   * the unique constraint lets one through and aborts the other, which is then
+   * read again and lands on the account the winner created.
+   */
+  async claimWithZitid(claim: ZitidClaim): Promise<ClaimResult> {
+    try {
+      return await this.db.transaction((tx) => this.claimWithZitidIn(tx, claim));
+    } catch (error) {
+      if (!isUniqueViolation(error)) throw error;
+      return this.db.transaction((tx) => this.claimWithZitidIn(tx, claim));
+    }
+  }
+
+  private async claimWithZitidIn(tx: Transaction, claim: ZitidClaim): Promise<ClaimResult> {
+    const { zitidUserId, profile } = claim;
+
+    const [linked] = await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(eq(users.zitidUserId, zitidUserId))
+      .limit(1);
+    if (linked) {
+      const [held] = await tx
+        .select({ gitHubUserId: gitHubIdentities.gitHubUserId })
         .from(gitHubIdentities)
-        .where(eq(gitHubIdentities.gitHubUserId, profile.gitHubUserId))
+        .where(
+          and(
+            eq(gitHubIdentities.userId, linked.id),
+            eq(gitHubIdentities.gitHubUserId, profile.gitHubUserId),
+          ),
+        )
         .limit(1);
+      if (!held) throw new ZitidLinkConflictError();
+    }
 
-      if (existing?.status === "CLAIMED" && existing.userId) {
-        const [account] = await tx
-          .select()
-          .from(users)
-          .where(eq(users.id, existing.userId))
-          .limit(1);
-        if (account) {
-          // Mirror GitHub's current facts. Without this a rename never reaches
-          // anyone who has already signed in, which is exactly the population
-          // that sees it, and 09: Identity's whole point is that the handle is
-          // display rather than identity: refreshing it moves nothing.
-          //
-          // The account's own `displayName` and `email` are left alone. Those
-          // belong to the Kreds account rather than to GitHub, and overwriting
-          // them on every sign-in would silently undo an edit the moment a
-          // profile page exists.
-          const [refreshed] = await tx
-            .update(gitHubIdentities)
-            .set({ login: profile.login, avatarUrl: profile.avatarUrl ?? null })
-            .where(eq(gitHubIdentities.gitHubUserId, profile.gitHubUserId))
-            .returning();
+    const result = await this.claimIn(tx, profile);
+    if (linked) {
+      // `claimIn` found the identity claimed by this same account.
+      if (result.user.id !== linked.id) throw new ZitidLinkConflictError();
+      return result;
+    }
 
-          return {
-            user: {
-              id: toUserId(account.id),
-              gitHubUserId: gitHubUserId(existing.gitHubUserId),
-              displayName: account.displayName,
-              createdAt: fromDate(account.createdAt),
-            },
-            identity: toDomain(refreshed ?? existing),
-            hadPriorHistory: false,
-          };
-        }
+    const [written] = await tx
+      .update(users)
+      .set({ zitidUserId })
+      .where(and(eq(users.id, result.user.id), isNull(users.zitidUserId)))
+      .returning({ id: users.id });
+    if (!written) throw new ZitidLinkConflictError();
+    return result;
+  }
+
+  private async claimIn(tx: Transaction, profile: GitHubProfile): Promise<ClaimResult> {
+    const [existing] = await tx
+      .select()
+      .from(gitHubIdentities)
+      .where(eq(gitHubIdentities.gitHubUserId, profile.gitHubUserId))
+      .limit(1);
+
+    if (existing?.status === "CLAIMED" && existing.userId) {
+      const [account] = await tx.select().from(users).where(eq(users.id, existing.userId)).limit(1);
+      if (account) {
+        // Mirror GitHub's current facts. Without this a rename never reaches
+        // anyone who has already signed in, which is exactly the population
+        // that sees it, and 09: Identity's whole point is that the handle is
+        // display rather than identity: refreshing it moves nothing.
+        //
+        // The account's own `displayName` and `email` are left alone. Those
+        // belong to the Kreds account rather than to GitHub, and overwriting
+        // them on every sign-in would silently undo an edit the moment a
+        // profile page exists.
+        const [refreshed] = await tx
+          .update(gitHubIdentities)
+          .set({ login: profile.login, avatarUrl: profile.avatarUrl ?? null })
+          .where(eq(gitHubIdentities.gitHubUserId, profile.gitHubUserId))
+          .returning();
+
+        return {
+          user: {
+            id: toUserId(account.id),
+            gitHubUserId: gitHubUserId(existing.gitHubUserId),
+            displayName: account.displayName,
+            createdAt: fromDate(account.createdAt),
+          },
+          identity: toDomain(refreshed ?? existing),
+          hadPriorHistory: false,
+        };
       }
+    }
 
-      const [account] = await tx
-        .insert(users)
-        .values({
-          displayName: profile.displayName?.trim() || profile.login,
-          email: profile.email ?? null,
-        })
-        .returning();
-      if (!account) throw new Error(`failed to create a Kreds account for ${profile.login}.`);
+    const [account] = await tx
+      .insert(users)
+      .values({
+        displayName: profile.displayName?.trim() || profile.login,
+        email: profile.email ?? null,
+      })
+      .returning();
+    if (!account) throw new Error(`failed to create a Kreds account for ${profile.login}.`);
 
-      const [identity] = await tx
-        .insert(gitHubIdentities)
-        .values({
-          gitHubUserId: profile.gitHubUserId,
+    const [identity] = await tx
+      .insert(gitHubIdentities)
+      .values({
+        gitHubUserId: profile.gitHubUserId,
+        login: profile.login,
+        avatarUrl: profile.avatarUrl ?? null,
+        status: "CLAIMED",
+        userId: account.id,
+        claimedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: gitHubIdentities.gitHubUserId,
+        set: {
           login: profile.login,
           avatarUrl: profile.avatarUrl ?? null,
           status: "CLAIMED",
           userId: account.id,
           claimedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: gitHubIdentities.gitHubUserId,
-          set: {
-            login: profile.login,
-            avatarUrl: profile.avatarUrl ?? null,
-            status: "CLAIMED",
-            userId: account.id,
-            claimedAt: new Date(),
-          },
-        })
-        .returning();
-      if (!identity) throw new Error(`failed to claim GitHub identity ${profile.gitHubUserId}.`);
-
-      return {
-        user: {
-          id: toUserId(account.id),
-          gitHubUserId: gitHubUserId(identity.gitHubUserId),
-          displayName: account.displayName,
-          createdAt: fromDate(account.createdAt),
         },
-        identity: toDomain(identity),
-        hadPriorHistory: existing !== undefined && existing.status !== "CLAIMED",
-      };
-    });
+      })
+      .returning();
+    if (!identity) throw new Error(`failed to claim GitHub identity ${profile.gitHubUserId}.`);
+
+    return {
+      user: {
+        id: toUserId(account.id),
+        gitHubUserId: gitHubUserId(identity.gitHubUserId),
+        displayName: account.displayName,
+        createdAt: fromDate(account.createdAt),
+      },
+      identity: toDomain(identity),
+      hadPriorHistory: existing !== undefined && existing.status !== "CLAIMED",
+    };
   }
 }

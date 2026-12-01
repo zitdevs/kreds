@@ -20,15 +20,47 @@ export interface SessionPayload {
  */
 export type OAuthPurpose = "SIGN_IN" | "PRIVATE_INGESTION";
 
+/**
+ * Which round trip a state is for. `ZITID_SIGN_IN` is the leg through ZitID
+ * that precedes Kreds' own GitHub sign-in; it is never sent to GitHub, so it
+ * is not an `OAuthPurpose`.
+ */
+export type StatePurpose = OAuthPurpose | "ZITID_SIGN_IN";
+
+/**
+ * What the ZitID leg learned, carried sealed to the GitHub leg.
+ *
+ * The GitHub leg is refused unless GitHub itself names `expectedGitHubUserId`,
+ * so a ZitID user can only ever finish signing in as the GitHub identity ZitID
+ * has linked to them.
+ */
+export interface ZitidLink {
+  readonly zitidUserId: string;
+  readonly expectedGitHubUserId: number;
+}
+
+function isZitidLink(value: unknown): value is ZitidLink {
+  if (typeof value !== "object" || value === null) return false;
+  const link = value as Record<string, unknown>;
+  return (
+    typeof link["zitidUserId"] === "string" &&
+    link["zitidUserId"] !== "" &&
+    Number.isSafeInteger(link["expectedGitHubUserId"]) &&
+    (link["expectedGitHubUserId"] as number) > 0
+  );
+}
+
 /** What a valid OAuth state opens to, once its nonce matched. */
 export interface OAuthState {
-  readonly purpose: OAuthPurpose;
+  readonly purpose: StatePurpose;
   /**
    * The version of the consent text the person was shown before being sent to
    * GitHub, chosen by the server when it started the round trip. `null` for a
    * round trip that showed none. Sealed, so the browser cannot change it.
    */
   readonly consentVersion: string | null;
+  /** Present only on the GitHub leg of a sign-in that came through ZitID. */
+  readonly zitid?: ZitidLink;
 }
 
 export const SESSION_COOKIE = "kreds_session";
@@ -127,12 +159,18 @@ export class SessionService {
    */
   issueState(
     response: Response,
-    purpose: OAuthPurpose = "SIGN_IN",
+    purpose: StatePurpose = "SIGN_IN",
     consentVersion?: string,
+    zitid?: ZitidLink,
   ): string {
     const nonce = randomBytes(16).toString("base64url");
     const token = this.seal(
-      { nonce, purpose, ...(consentVersion === undefined ? {} : { consentVersion }) },
+      {
+        nonce,
+        purpose,
+        ...(consentVersion === undefined ? {} : { consentVersion }),
+        ...(zitid === undefined ? {} : { zitid }),
+      },
       STATE_TTL_SECONDS,
     );
     response.cookie(OAUTH_STATE_COOKIE, token, {
@@ -156,12 +194,15 @@ export class SessionService {
     response: Response,
     cookie: string | undefined,
     returned: string | undefined,
-    purpose: OAuthPurpose = "SIGN_IN",
+    purpose: StatePurpose = "SIGN_IN",
   ): OAuthState | null {
     response.clearCookie(OAUTH_STATE_COOKIE, { path: "/" });
-    const opened = this.open<{ nonce: string; purpose?: OAuthPurpose; consentVersion?: string }>(
-      cookie,
-    );
+    const opened = this.open<{
+      nonce: string;
+      purpose?: StatePurpose;
+      consentVersion?: string;
+      zitid?: unknown;
+    }>(cookie);
     if (!opened || !returned) return null;
     if ((opened.purpose ?? "SIGN_IN") !== purpose) return null;
 
@@ -171,6 +212,14 @@ export class SessionService {
     return {
       purpose,
       consentVersion: typeof opened.consentVersion === "string" ? opened.consentVersion : null,
+      ...(isZitidLink(opened.zitid)
+        ? {
+            zitid: {
+              zitidUserId: opened.zitid.zitidUserId,
+              expectedGitHubUserId: opened.zitid.expectedGitHubUserId,
+            },
+          }
+        : {}),
     };
   }
 }

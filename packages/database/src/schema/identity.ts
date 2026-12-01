@@ -27,6 +27,13 @@ export const users = pgTable("users", {
   displayName: text("display_name").notNull(),
   /** Contact only. Never an identifier: GitHub lets people change and hide it. */
   email: text("email"),
+  /**
+   * The ZitID user this account signs in as, when the instance signs in through
+   * ZitID. A second key on the account, never the identity: that stays the
+   * GitHub numeric id (09: Identity). Set once, on the first ZitID sign-in, and
+   * never moved to another account. Unique, so one ZitID user is one account.
+   */
+  zitidUserId: uuid("zitid_user_id").unique(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
