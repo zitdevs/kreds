@@ -17,6 +17,8 @@
 
 export { KredSymbol, KredsMark, type KredSymbolProps, type KredsMarkProps } from "./brand";
 export { Badge } from "./badge";
+export { CookieConsent, type CookieConsentProps } from "./consent/cookie-consent";
+export { CookieSettingsButton } from "./consent/cookie-settings-button";
 export { ActionButton, Button, buttonClassName } from "./button";
 export { Eyebrow, Section } from "./section";
 export {
