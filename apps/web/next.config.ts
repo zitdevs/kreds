@@ -10,8 +10,9 @@ const nextConfig: NextConfig = {
    * so Next has to compile it alongside the app.
    */
   transpilePackages: ["@kreds/ui"],
-  // Fonts are self-hosted by next/font and every icon is inline SVG, so the
-  // page makes no third-party requests at all. Nothing to preconnect to.
+  // Fonts are self-hosted by next/font and every icon is inline SVG. The only
+  // other origins the page talks to are Umami (analytics.zitdevs.com) and,
+  // after the visitor accepts the cookie banner, Microsoft Clarity.
   experimental: {
     optimizePackageImports: ["geist"],
   },

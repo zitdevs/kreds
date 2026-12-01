@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { GeistSans } from "geist/font/sans";
 import { GeistMono } from "geist/font/mono";
+import { CookieConsent } from "@kreds/ui";
 import { site, links, analytics, clarity } from "@/lib/site";
 import { plans } from "@/lib/pricing";
 import { faqs } from "@/lib/faq";
@@ -136,12 +137,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`}>
       <head>
         {/*
-          Umami and Clarity are the only third-party origins this page touches.
-          Preconnecting warms DNS and TLS while the HTML is still parsing, so
-          the first beacon does not pay for a cold handshake.
+          Umami is the only other origin every page load touches. Preconnecting
+          warms DNS and TLS while the HTML is still parsing, so the first beacon
+          does not pay for a cold handshake. Clarity gets no preconnect: even
+          that would contact clarity.ms before the visitor has said yes.
         */}
         <link rel="preconnect" href={analytics.origin} />
-        <link rel="preconnect" href="https://www.clarity.ms" />
         {/*
           A plain deferred tag rather than next/script: `afterInteractive`
           waits for hydration, so anyone who leaves before React boots is
@@ -153,17 +154,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           src={analytics.src}
           data-website-id={analytics.websiteId}
           data-domains={analytics.domains}
-        />
-        {/*
-          Clarity's own loader, kept as they ship it. It is not optional
-          boilerplate: the tag at clarity.ms/tag/<id> calls window.clarity()
-          on its first line, so without this queue stub defined first it
-          throws. Loading the tag on its own does not work.
-        */}
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","${clarity.projectId}");`,
-          }}
+          data-do-not-track="true"
         />
         <script
           type="application/ld+json"
@@ -178,6 +169,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           Skip to content
         </a>
         {children}
+        {/* Clarity is loaded from here, and only after the visitor accepts. */}
+        <CookieConsent
+          clarityProjectId={clarity.projectId}
+          clarityHosts={clarity.hosts}
+          privacyHref={links.privacy}
+        />
       </body>
     </html>
   );

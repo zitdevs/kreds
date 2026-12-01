@@ -94,6 +94,8 @@ export interface SiteFooterProps {
   readonly domain: string;
   readonly licenseHref: string;
   readonly brandHref?: string;
+  /** Extra controls for the bottom bar, such as the cookie settings button. */
+  readonly meta?: ReactNode;
 }
 
 export function SiteFooter({
@@ -106,6 +108,7 @@ export function SiteFooter({
   domain,
   licenseHref,
   brandHref,
+  meta,
 }: SiteFooterProps) {
   return (
     <footer className="border-line border-t">
@@ -153,12 +156,15 @@ export function SiteFooter({
             {" · "}
             <span className="font-mono">{domain}</span>
           </p>
-          <p>
-            Kreds Core is{" "}
-            <Link href={licenseHref} className="text-ink-dim hover:text-ink transition-colors">
-              AGPLv3
-            </Link>
-          </p>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+            {meta}
+            <p>
+              Kreds Core is{" "}
+              <Link href={licenseHref} className="text-ink-dim hover:text-ink transition-colors">
+                AGPLv3
+              </Link>
+            </p>
+          </div>
         </div>
       </div>
     </footer>

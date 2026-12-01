@@ -12,7 +12,12 @@ export const site = {
 } as const;
 
 /**
- * Self-hosted Umami. Cookieless, no personal data, so no consent banner.
+ * Self-hosted Umami, on analytics.zitdevs.com, so a separate origin from this
+ * site. Cookieless: it stores nothing on the visitor's device, which is why it
+ * sits outside the consent banner. It is not data-free, though: each beacon
+ * still carries the visitor's IP address and user agent to our server, where
+ * Umami derives a country and a session hash from them. `data-do-not-track`
+ * on the tag stops the beacon entirely when the browser sends Do Not Track.
  *
  * `domains` scopes collection to the production hostname: without it, every
  * page load on the Railway preview URL and on localhost lands in the same
@@ -31,11 +36,17 @@ export const analytics = {
  * Unlike Umami this is NOT cookieless: the loader declares `_clck` plus the
  * Microsoft Advertising identifiers `_uetmsclkid` and `_uetvid`, all with a
  * 365-day expiry, and `content: true` means the DOM is captured for replay.
- * Treat it as consent-requiring in the EU, and configure masking before the
- * app itself (real handles, real team data) is ever recorded.
+ * So it never loads until the visitor accepts the cookie banner
+ * (`CookieConsent` in @kreds/ui), and ad storage is always signalled as
+ * denied. Configure masking before the app itself (real handles, real team
+ * data) is ever recorded.
+ *
+ * `hosts` are exact hostnames. Previews and localhost never load Clarity, so
+ * they cannot pollute the recordings.
  */
 export const clarity = {
   projectId: "y64elrildm",
+  hosts: ["kreds.sh", "www.kreds.sh"],
 } as const;
 
 export const links = {
@@ -57,6 +68,7 @@ export const links = {
   contributionRules: "https://docs.kreds.sh/economy/contribution-rules",
   architecture: "https://docs.kreds.sh/architecture/core-and-network",
   trademarks: "https://docs.kreds.sh/legal/trademarks",
+  privacy: "https://docs.kreds.sh/legal/privacy",
 
   contributing: "https://github.com/zitdevs/kreds/blob/main/.github/CONTRIBUTING.md",
   changelog: "https://github.com/zitdevs/kreds/blob/main/CHANGELOG.md",

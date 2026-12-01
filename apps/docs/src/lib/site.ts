@@ -21,6 +21,8 @@ export const links = {
   security: "https://github.com/zitdevs/kreds/blob/main/.github/SECURITY.md",
   codeOfConduct: "https://github.com/zitdevs/kreds/blob/main/.github/CODE_OF_CONDUCT.md",
   support: "https://github.com/zitdevs/kreds/blob/main/.github/SUPPORT.md",
+  /** Not published yet; linked from the cookie banner so it resolves once it is. */
+  privacy: "/legal/privacy",
   /** Where an unpublished repository-relative link resolves to. */
   repoBlob: "https://github.com/zitdevs/kreds/blob/main",
   /** Where the markdown behind a published page lives. */
@@ -29,7 +31,13 @@ export const links = {
 } as const;
 
 /**
- * Self-hosted Umami, on its own website id. Sharing the marketing site's id
+ * Self-hosted Umami, on its own website id. Cookieless, so it sits outside the
+ * consent banner, but not data-free: each beacon carries the visitor's IP
+ * address and user agent to analytics.zitdevs.com, where Umami derives a
+ * country and a session hash from them. `data-do-not-track` on the tag stops
+ * the beacon entirely when the browser sends Do Not Track.
+ *
+ * Its own website id. Sharing the marketing site's id
  * merged both surfaces into a single property, so documentation traffic was
  * indistinguishable from the landing page's.
  *
@@ -47,4 +55,10 @@ export const analytics = {
   domains: "docs.kreds.sh",
 } as const;
 
-export const clarity = { projectId: "y64elrildm" } as const;
+/**
+ * Microsoft Clarity: heatmaps and session replay. It sets cookies, so it
+ * never loads until the visitor accepts the cookie banner (`CookieConsent` in
+ * @kreds/ui), and only on the production hostname: previews and localhost
+ * never load it.
+ */
+export const clarity = { projectId: "y64elrildm", hosts: ["docs.kreds.sh"] } as const;
