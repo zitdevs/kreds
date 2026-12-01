@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { GeistSans } from "geist/font/sans";
 import { GeistMono } from "geist/font/mono";
-import { SiteFooter, SiteHeader } from "@kreds/ui";
+import { CookieConsent, CookieSettingsButton, SiteFooter, SiteHeader } from "@kreds/ui";
 
 import { SECTIONS } from "@/lib/content";
 import { analytics, clarity, links, site } from "@/lib/site";
@@ -87,28 +87,18 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`}>
       <head>
         {/*
-          Umami and Clarity are the only third-party origins this page touches.
-          Preconnecting warms DNS and TLS while the HTML is still parsing, so
-          the first beacon does not pay for a cold handshake.
+          Umami is the only other origin every page load touches. Preconnecting
+          warms DNS and TLS while the HTML is still parsing, so the first beacon
+          does not pay for a cold handshake. Clarity gets no preconnect: even
+          that would contact clarity.ms before the visitor has said yes.
         */}
         <link rel="preconnect" href={analytics.origin} />
-        <link rel="preconnect" href="https://www.clarity.ms" />
-        {/*
-          Clarity's own loader, kept as they ship it. It is not optional
-          boilerplate: the tag at clarity.ms/tag/<id> calls window.clarity()
-          on its first line, so without this queue stub defined first it
-          throws. Loading the tag on its own does not work.
-        */}
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","${clarity.projectId}");`,
-          }}
-        />
         <script
           defer
           src={analytics.src}
           data-website-id={analytics.websiteId}
           data-domains={analytics.domains}
+          data-do-not-track="true"
         />
       </head>
       <body className="font-sans antialiased">
@@ -138,6 +128,14 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           authorUrl={site.authorUrl}
           domain={site.domain}
           licenseHref={links.license}
+          meta={<CookieSettingsButton />}
+        />
+
+        {/* Clarity is loaded from here, and only after the visitor accepts. */}
+        <CookieConsent
+          clarityProjectId={clarity.projectId}
+          clarityHosts={clarity.hosts}
+          privacyHref={links.privacy}
         />
       </body>
     </html>
